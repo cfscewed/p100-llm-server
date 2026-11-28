@@ -3,7 +3,8 @@
 #
 # Installs, in order: NVIDIA 580 driver + CUDA 12.9 (held), the p100-power service, llama.cpp
 # built for the P100 (sm_60), Qwen 3.8 27B Q6_K + vision projector, llama-server as a service,
-# SearXNG and Open WebUI. Optional: the llm-dashboard and ARCTIC fan control.
+# SearXNG and Open WebUI. MTP (multi-token prediction) is on by default, which takes generation
+# from about 20 to 34-44 tokens/s. Optional: the llm-dashboard and ARCTIC fan control.
 #
 # Usage (as a normal user with sudo, NOT as root):
 #   bash p100-llm-setup.sh                      # core setup (Steps 1-6)
@@ -32,11 +33,12 @@ WEBUI_PORT=3000
 SEARXNG_PORT=8888
 DASH_REPO="https://github.com/cfscewed/llm-dashboard"
 FANS_REPO="https://github.com/cfscewed/arctic-fan-control"
+MTP_DRAFT="${MTP_DRAFT:-3}"                             # tokens drafted per step; 0 turns MTP off
 WITH_DASHBOARD=0
 WITH_FANS=0
 
 usage() {
-  sed -n '2,18p' "$0" | sed 's/^# \{0,1\}//'
+  sed -n '2,19p' "$0" | sed 's/^# \{0,1\}//'
   cat <<EOF
 
 Options:
@@ -45,6 +47,8 @@ Options:
   --power WATTS        GPU power limit per card (default $POWER_LIMIT)
   --model-repo REPO    Hugging Face repo for the model (default $MODEL_REPO)
   --model-file FILE    model file in that repo (default $MODEL_FILE)
+  --mtp-draft N        MTP tokens drafted per step (default $MTP_DRAFT; best on P100: 3)
+  --no-mtp             run without MTP speculative decoding
   -h, --help           show this help
 EOF
 }
@@ -56,6 +60,8 @@ while [ $# -gt 0 ]; do
     --power) POWER_LIMIT="$2"; shift ;;
     --model-repo) MODEL_REPO="$2"; shift ;;
     --model-file) MODEL_FILE="$2"; shift ;;
+    --mtp-draft) MTP_DRAFT="$2"; shift ;;
+    --no-mtp) MTP_DRAFT=0 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown option: $1"; usage; exit 2 ;;
   esac
@@ -156,6 +162,14 @@ if [ ! -x "$LLAMA_DIR/build/bin/llama-server" ]; then
       || die "llama.cpp build failed. See $LLAMA_DIR/build.log"
   fi
 fi
+has_mtp() { "$LLAMA_DIR/build/bin/llama-server" --help 2>/dev/null | grep -q draft-mtp; }
+if [ "$MTP_DRAFT" != 0 ] && ! has_mtp; then
+  warn "this llama.cpp build has no MTP support; updating and rebuilding (about 15 minutes)"
+  git -C "$LLAMA_DIR" pull -q
+  cmake --build "$LLAMA_DIR/build" --config Release -j 4 >>"$LLAMA_DIR/build.log" 2>&1 \
+    || die "llama.cpp rebuild failed. See $LLAMA_DIR/build.log"
+  has_mtp || { warn "still no MTP support in this llama.cpp; continuing without it"; MTP_DRAFT=0; }
+fi
 ok "llama-server built at $LLAMA_DIR/build/bin/llama-server"
 
 # ---------------------------------------------------------------- Step 4: model
@@ -177,7 +191,10 @@ if ! sudo test -s /etc/llama-server.env; then
   ok "new API key written to /etc/llama-server.env (root-only; never share it)"
 fi
 sudo chmod 600 /etc/llama-server.env
-sudo tee /etc/systemd/system/llama-server.service >/dev/null <<EOF
+write_llama_unit() {
+  local spec=""
+  [ "$MTP_DRAFT" != 0 ] && spec=" --spec-type draft-mtp --spec-draft-n-max ${MTP_DRAFT}"
+  sudo tee /etc/systemd/system/llama-server.service >/dev/null <<EOF
 [Unit]
 Description=llama.cpp server (${MODEL_FILE%.gguf})
 After=network-online.target p100-power.service
@@ -190,25 +207,36 @@ ExecStart=${LLAMA_DIR}/build/bin/llama-server \\
   --mmproj ${MODEL_DIR}/${MMPROJ_FILE} \\
   -ngl 99 -fa 1 -ctk q4_0 -ctv q4_0 \\
   -c 131072 -b 32768 -ub 2048 -np 1 \\
-  --host 127.0.0.1 --port ${LLAMA_PORT} --api-key \${LLAMA_API_KEY}
+  --host 127.0.0.1 --port ${LLAMA_PORT} --api-key \${LLAMA_API_KEY}${spec}
 Restart=on-failure
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
 EOF
-sudo systemctl daemon-reload
-sudo systemctl enable llama-server >/dev/null 2>&1
-sudo systemctl restart llama-server
+}
+start_llama() {
+  write_llama_unit
+  sudo systemctl daemon-reload
+  sudo systemctl enable llama-server >/dev/null 2>&1
+  sudo systemctl restart llama-server
+  printf '    waiting for the model to load (about 2 minutes) '
+  for _ in $(seq 1 60); do
+    code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" "http://127.0.0.1:${LLAMA_PORT}/v1/models" || true)
+    [ "$code" = 200 ] && break
+    printf '.'; sleep 5
+  done
+  echo
+  [ "${code:-}" = 200 ]
+}
 KEY=$(sudo grep -oP '^LLAMA_API_KEY=\K.*' /etc/llama-server.env)
-printf '    waiting for the model to load (about 2 minutes) '
-for _ in $(seq 1 60); do
-  code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $KEY" "http://127.0.0.1:${LLAMA_PORT}/v1/models" || true)
-  [ "$code" = 200 ] && break
-  printf '.'; sleep 5
-done
-echo
-[ "${code:-}" = 200 ] || die "llama-server did not come up. Look at: journalctl -u llama-server -n 50"
-ok "llama-server answering"
+if ! start_llama; then
+  [ "$MTP_DRAFT" != 0 ] || die "llama-server did not come up. Look at: journalctl -u llama-server -n 50"
+  warn "llama-server did not start with MTP (the model file may lack the nextn heads); trying without it"
+  MTP_DRAFT=0
+  start_llama || die "llama-server did not come up. Look at: journalctl -u llama-server -n 50"
+fi
+if [ "$MTP_DRAFT" != 0 ]; then ok "llama-server answering, MTP on (drafting $MTP_DRAFT tokens)"; else ok "llama-server answering, MTP off"; fi
 
 # ---------------------------------------------------------------- Step 6: SearXNG and Open WebUI
 step "Step 6: Docker, SearXNG and Open WebUI"
@@ -351,6 +379,7 @@ EOF
 [ "$WITH_DASHBOARD" = 1 ] && echo "  Dashboard:    http://${IP}:8080"
 cat <<EOF
   API key:      sudo cat /etc/llama-server.env   (keep it private)
+  Speed test:   bash mtp-bench.sh   (in the p100-llm-server repo)
 
 If Open WebUI has no model listed: Admin Panel > Settings > Connections, add
 http://127.0.0.1:${LLAMA_PORT}/v1 with the API key. Log out and back in once so

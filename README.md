@@ -2,7 +2,7 @@
 
 Run a 27B model on two used **NVIDIA Tesla P100 16 GB** cards: Qwen 3.8 27B fully on GPU with a 131,072-token context, image input, private web search and a ChatGPT-style web UI on your LAN. One script sets it all up on Ubuntu 24.04.
 
-About **19 tokens/s** on the reference build, with the whole machine drawing about 95 to 112 W at idle.
+About **34 to 44 tokens/s** on the reference build with MTP turned on (20 without it), with the whole machine drawing about 95 to 112 W at idle.
 
 ![Setup flow](P100-LLM-Setup-Flowchart.png)
 
@@ -32,6 +32,8 @@ bash p100-llm-setup.sh --dashboard --fans
 | `--power WATTS` | GPU power limit per card (default `175`) |
 | `--model-repo REPO` | Hugging Face repo for the model (default `bartowski/Qwen3.8-27B-GGUF`) |
 | `--model-file FILE` | Model file in that repo (default `Qwen3.8-27B-Q6_K.gguf`) |
+| `--mtp-draft N` | MTP tokens drafted per step (default `3`, the best value on P100s) |
+| `--no-mtp` | Run without MTP |
 | `-h`, `--help` | Show help |
 
 The script is safe to run again: each step checks whether it is already done, so it also works for adding `--dashboard` or `--fans` later.
@@ -44,10 +46,40 @@ The script is safe to run again: each step checks whether it is already done, so
 | 2 | `p100-power` service: persistence mode and power limit at boot | systemd |
 | 3 | llama.cpp built with CUDA for the P100 (`sm_60`) | `~/llama.cpp` |
 | 4 | Qwen 3.8 27B Q6_K (23.9 GB) and its vision projector | `~/models` |
-| 5 | `llama-server` service with an API key | `127.0.0.1:8090` |
+| 5 | `llama-server` service with an API key and MTP | `127.0.0.1:8090` |
 | 6 | SearXNG (web search) and Open WebUI (chat), in Docker | `127.0.0.1:8888`, port `3000` |
 | 7 | llm-dashboard (with `--dashboard`) | port `8080` |
 | 8 | ARCTIC fan driver via DKMS, `fanctl`, `llm-fans` (with `--fans`) | `/usr/local/bin` |
+
+## Faster generation with MTP
+
+Qwen 3.8 was trained with built-in **multi-token prediction (MTP)** heads, and the GGUF keeps them (the `nextn` tensors in the load log). The script turns them on with `--spec-type draft-mtp --spec-draft-n-max 3`. No extra model download, and no change needed in Open WebUI, the dashboard or anything else that calls the API.
+
+**How it works:** each token normally needs one full pass over all 27B weights, and on the P100 that pass is limited by memory bandwidth. With MTP, the small heads guess the next few tokens and the full model checks all the guesses in a single pass. Every correct guess is a token for free; a wrong one is thrown away, so the answers are exactly what you'd get without MTP.
+
+Measured on the reference build (tokens/s, 400-token answers):
+
+| Prompt | MTP off | Draft 2 | **Draft 3** | Draft 4 | Accepted at 3 |
+| --- | --- | --- | --- | --- | --- |
+| Code | 20.0 | 35.6 | **37.2** | 35.4 | 71% |
+| JSON | 20.0 | 40.8 | **44.4** | 49.0 | 88% |
+| Prose | 20.0 | 34.4 | **33.8** | 30.8 | 62% |
+
+Draft 3 is the best all-round value: draft 4 is fastest for JSON but drafts too many tokens that get thrown away on code and prose. Prompt processing drops about 5%, and VRAM rises by under 0.2 GB (about 14.8 and 15.1 GB used of 16 GB with the full 131,072-token context).
+
+MTP helps only one request at a time, which is why the service runs `-np 1`.
+
+**Check or tune it on your machine:**
+
+```bash
+bash mtp-bench.sh                  # speed and acceptance as it runs now
+bash mtp-bench.sh --off            # compare with MTP off
+bash mtp-bench.sh --sweep 2 3 4    # try several draft counts
+```
+
+`--off` and `--sweep` restore the service file when they finish. To change the draft count for good, re-run the setup script with `--mtp-draft N`.
+
+**Already installed with an older version of this script?** Pull the repo and run the script again: it rebuilds llama.cpp if your build is too old for MTP and rewrites the service with the MTP flags. If the server won't start with MTP (for example, a model file without the `nextn` heads), the script falls back to running without it.
 
 ## Hardware
 
@@ -83,6 +115,8 @@ Log out and back in once so `docker` works without `sudo`.
 | --- | --- |
 | A card is missing in `nvidia-smi` | Turn on Above 4G Decoding in the BIOS; check the EPS power adapters |
 | API answers 503 | The model is still loading; wait about 2 minutes |
+| `mtp-bench.sh` shows `accepted 0/0` | MTP is off: check `grep -o -- '--spec[^$]*' /etc/systemd/system/llama-server.service`, then re-run the setup script |
+| Out of memory at start with MTP | Lower the context: edit `-c 131072` to `-c 65536` in the service file, then `sudo systemctl daemon-reload && sudo systemctl restart llama-server` |
 | Build fails with undefined `ggml_vec_dot_*` | The script retries after deleting empty object files; if it still fails, see `~/llama.cpp/build.log` |
 | No model in Open WebUI | Admin Panel → Settings → Connections: add `http://127.0.0.1:8090/v1` with the API key |
 | SearXNG returns 403 | Set `formats: [html, json]` under `search:` in `~/searxng/settings.yml`, then `sudo docker restart searxng` |
