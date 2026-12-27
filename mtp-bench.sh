@@ -7,6 +7,7 @@
 #
 # Sends a code, a JSON and a prose prompt and prints tokens/s and accepted/drafted tokens.
 # Each restart reloads the model, about 2 minutes.
+# Benchmarks whichever model is running: switch first with  llm-switch qwen38  or  llm-switch qwen4.
 set -euo pipefail
 
 URL="http://127.0.0.1:${LLAMA_PORT:-8090}"
@@ -40,10 +41,17 @@ bench() {
 
 restart() { sudo systemctl daemon-reload && sudo systemctl restart llama-server; }
 
-# set_spec N : N=0 removes the MTP flags, otherwise sets --spec-draft-n-max N
+# set_spec N : start from the saved service file; N=0 removes the MTP flags, otherwise set the draft count
+# (only the count changes, so --spec-draft-p-min and the draft cache flags stay as they were)
 set_spec() {
-  sudo sed -i -E 's/ --spec-type draft-mtp --spec-draft-n-max [0-9]+//' "$UNIT"
-  [ "$1" = 0 ] || sudo sed -i -E "s/(--api-key \\\$\{LLAMA_API_KEY\})/\1 --spec-type draft-mtp --spec-draft-n-max $1/" "$UNIT"
+  sudo cp "$BACKUP" "$UNIT"
+  if [ "$1" = 0 ]; then
+    sudo sed -i -E 's/ --spec-type draft-mtp --spec-draft-n-max [0-9]+( --spec-draft-p-min [0-9.]+)?//' "$UNIT"
+  elif grep -q -- '--spec-draft-n-max' "$UNIT"; then
+    sudo sed -i -E "s/--spec-draft-n-max [0-9]+/--spec-draft-n-max $1/" "$UNIT"
+  else
+    sudo sed -i -E "s/(--api-key \\\$\{LLAMA_API_KEY\})/\1 --spec-type draft-mtp --spec-draft-n-max $1/" "$UNIT"
+  fi
   restart
 }
 
@@ -54,6 +62,6 @@ case "${1:-}" in
     if [ "$1" = --off ]; then set_spec 0; bench "MTP off"
     else shift; [ $# -gt 0 ] || set -- 1 2 3 4; for N in "$@"; do set_spec "$N"; bench "MTP draft $N"; done; fi
     ;;
-  -h|--help) sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//' ;;
+  -h|--help) sed -n '2,10p' "$0" | sed 's/^# \{0,1\}//' ;;
   *) bench "current: $(grep -oE -- '--spec-draft-n-max [0-9]+' "$UNIT" || echo 'MTP off')" ;;
 esac
